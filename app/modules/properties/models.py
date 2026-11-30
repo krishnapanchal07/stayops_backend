@@ -11,11 +11,13 @@ class Property(Base):
     __table_args__ = (
         CheckConstraint("status IN ('ACTIVE','INACTIVE','MAINTENANCE','ARCHIVED')", name='valid_status'),
         CheckConstraint("type IN ('PG','HOSTEL','CO_LIVING')", name='valid_type'),
+        CheckConstraint("gender_policy IN ('male', 'female', 'unisex')", name='valid_gender_policy'),
         CheckConstraint('(latitude IS NULL AND longitude IS NULL) OR (latitude BETWEEN -85.05112878 AND 85.05112878 AND longitude BETWEEN -180 AND 180)', name='coordinates'),
     )
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: str(uuid4()))
     name: Mapped[str] = mapped_column(String(80), index=True)
     type: Mapped[str] = mapped_column(String(16), index=True)
+    gender_policy: Mapped[str | None] = mapped_column(String(8))
     owner_user_id: Mapped[UUID | None] = mapped_column(ForeignKey('users.id'), index=True)
     address: Mapped[str] = mapped_column(String(160))
     locality: Mapped[str] = mapped_column(String(100), default='')

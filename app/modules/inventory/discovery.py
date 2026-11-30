@@ -1,7 +1,7 @@
 """Paged public properties filtered by eligible canonical beds."""
 from math import isfinite
 from fastapi import APIRouter, Depends, Request, Query
-from sqlalchemy import select, func, or_, and_, cast, String
+from sqlalchemy import select, func, or_, and_
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.modules.inventory import management as m
@@ -12,6 +12,12 @@ from app.modules.tenants.models import Occupancy
 
 router=APIRouter()
 
+
+def has_amenity(column, name):
+    values = func.json_array_elements_text(column).table_valued('value')
+    return select(1).where(func.lower(values.c.value) == name.lower()).exists()
+
+
 @router.get('/public/discovery')
 def discovery(request:Request,db:Session=Depends(get_db),offset:int=Query(0,ge=0),limit:int=Query(4,ge=1,le=20)):
     p=request.query_params
@@ -21,14 +27,14 @@ def discovery(request:Request,db:Session=Depends(get_db),offset:int=Query(0,ge=0
     rents={'UNDER_6000':Bed.rent<6000,'6000_8000':and_(Bed.rent>=6000,Bed.rent<=8000),'8000_10000':and_(Bed.rent>8000,Bed.rent<=10000),'ABOVE_10000':Bed.rent>10000}
     if p.get('rentRange') in rents: eligible=eligible.where(rents[p['rentRange']])
     for amenity in p.getlist('amenity')[:30]:
-        eligible=eligible.where(or_(cast(Room.amenities,String).ilike('%"'+amenity.replace('%','').replace('_','')+'"%'),cast(Property.amenities,String).ilike('%"'+amenity.replace('%','').replace('_','')+'"%')))
+        eligible=eligible.where(or_(has_amenity(Room.amenities, amenity), has_amenity(Property.amenities, amenity)))
     e=eligible.subquery()
     stats=select(e.c.property_id,func.count().label('availableBeds'),func.count(func.distinct(e.c.room_id)).label('availableRooms'),func.min(e.c.rent).label('rent')).group_by(e.c.property_id).subquery()
     stmt=properties.public_scope(select(Property).join(stats,stats.c.property_id==Property.id))
     for column,key in ((Property.id,'propertyId'),(Property.city,'city'),(Property.type,'propertyType')):
         if p.get(key): stmt=stmt.where(column==p[key])
     if p.get('locality'): stmt=stmt.where(func.trim(func.regexp_replace(Property.address,'^.*,',''))==p['locality'])
-    if p.get('gender'): stmt=stmt.where(False) # No invented gender policy.
+    if p.get('gender'): stmt=stmt.where(Property.gender_policy == p['gender'])
     if p.get('query'):
         needle='%'+p['query'][:120].replace('%',r'\%').replace('_',r'\_')+'%'
         stmt=stmt.where(or_(Property.name.ilike(needle),Property.address.ilike(needle),Property.city.ilike(needle)))

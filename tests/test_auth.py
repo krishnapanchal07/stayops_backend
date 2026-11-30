@@ -11,6 +11,7 @@ import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from fastapi import HTTPException
 from sqlalchemy import func, inspect, select, text
 from sqlalchemy.exc import IntegrityError
@@ -35,7 +36,7 @@ def test_health_and_migrations(setup):
     assert client.get("/api/v1/health").json()["database"] == "ok"
     with engine.connect() as connection:
         assert connection.execute(text("SELECT version() ")).scalar().startswith("PostgreSQL 18")
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0009_inquiry_accounts"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar() == ScriptDirectory.from_config(config).get_current_head()
         assert compare_metadata(MigrationContext.configure(connection), Base.metadata) == []
     with factory() as db:
         assert db.scalar(select(func.count()).select_from(Role)) == 7

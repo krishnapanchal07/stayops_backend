@@ -7,6 +7,7 @@ class PropertyWrite(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
     name: str = Field(min_length=2, max_length=80)
     type: Literal['PG', 'HOSTEL', 'CO_LIVING']
+    genderPolicy: Literal['male', 'female', 'unisex'] | None = None
     address: str = Field(min_length=1, max_length=160)
     city: str = Field(min_length=1, max_length=100)
     state: str = Field(min_length=1, max_length=100)

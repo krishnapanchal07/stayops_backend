@@ -21,6 +21,13 @@ DEMOS = [
     ('DEMO Amber Co-living','CO_LIVING',['living-balcony','bedroom','kitchen','exterior']),
 ]
 
+# Approximate map pins for fictional listings, at neighbourhood scale.
+DEMO_COORDINATES = {
+    'DEMO Cedar Courtyard PG': (23.03, 72.55),
+    'DEMO Willow Shared Hostel': (23.05, 72.58),
+    'DEMO Amber Co-living': (23.04, 72.52),
+}
+
 
 def seed(client):
     if get_settings().app_env != 'development':
@@ -45,9 +52,10 @@ def seed(client):
             if not item['isDemo'] or item['address'] != 'DEMO address — fictional development accommodation':
                 raise RuntimeError('Existing user record has a matching name; refusing to overwrite.')
         else:
+            latitude, longitude = DEMO_COORDINATES[name]
             response = client.post('/properties',json=dict(name=name,type=kind,address='DEMO address — fictional development accommodation',
                 city='Ahmedabad',state='Gujarat',description='DEMO only. Fictional accommodation for StayOps development. Licensed stock photographs illustrate rooms and shared spaces; they do not depict this fictional address.',
-                amenities=['Wi-Fi','Laundry','Study Table','Housekeeping'],isDemo=True,isPublic=True))
+                amenities=['Wi-Fi','Laundry','Study Table','Housekeeping'],latitude=latitude,longitude=longitude,isDemo=True,isPublic=True))
             response.raise_for_status()
             item = response.json()
         response = client.post(f"/properties/{item['id']}/images",files=[('files',(name+'.jpg',(folder/(name+'.jpg')).read_bytes(),'image/jpeg')) for name in photos])

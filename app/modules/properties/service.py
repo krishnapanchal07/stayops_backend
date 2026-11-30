@@ -62,8 +62,11 @@ def write(db, payload, user, item=None):
         raise HTTPException(409, 'A property with this name and address already exists.')
     old_owner = item.owner_user_id if item else None
     item = item or Property()
-    mapping = {'postalCode':'postal_code','contactNumber':'contact_number','ownerUserId':'owner_user_id','isPublic':'is_public','isDemo':'is_demo'}
-    for key,value in payload.model_dump().items():
+    mapping = {'postalCode':'postal_code','contactNumber':'contact_number','ownerUserId':'owner_user_id','isPublic':'is_public','isDemo':'is_demo','genderPolicy':'gender_policy'}
+    fields = payload.model_dump()
+    if 'genderPolicy' not in payload.model_fields_set:
+        fields.pop('genderPolicy')
+    for key,value in fields.items():
         setattr(item,mapping.get(key,key),value)
     item.owner_user_id = owner_id
     item.archived_at = now() if item.status == 'ARCHIVED' else None
@@ -118,7 +121,7 @@ def output(item, occupied=None, public=False, detail=True, user=None):
     cover = next((i for i in gallery if i['isCover']), gallery[0] if gallery else None)
     result = dict(id=item.id,name=item.name,type=item.type,address=item.address,locality=item.locality,city=item.city,
         state=item.state,postalCode=item.postal_code,country=item.country,description=item.description,amenities=item.amenities,
-        status=item.status,latitude=item.latitude,longitude=item.longitude,isDemo=item.is_demo,
+        status=item.status,latitude=item.latitude,longitude=item.longitude,isDemo=item.is_demo,genderPolicy=item.gender_policy,
         images=gallery if detail else [],coverImage=cover)
     if not public:
         can_finance=user is not None and user.role_id!='TENANT' and 'PAYMENT_VIEW' in {p.id for p in user.role.permissions}
