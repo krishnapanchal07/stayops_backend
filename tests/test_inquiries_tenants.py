@@ -1,15 +1,17 @@
 from app.modules.properties.models import Property
 """Phase 2 tests run only on the disposable PostgreSQL cluster from conftest."""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from urllib.parse import unquote
 from uuid import UUID
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from conftest import authorization, sign_in
-from app.modules.auth.models import PropertyAssignment, User
+from app.modules.auth.models import AuthEmailAttempt, PropertyAssignment, User
+from app.core.security import now
 from app.modules.inquiries import service as inquiries
 from app.modules.inquiries.models import Inquiry, InquiryStatusEvent
 from app.modules.tenants.models import Occupancy, Tenant, TenantActivity
@@ -52,13 +54,14 @@ def test_guest_submission_and_validation(client):
 
 
 def test_idempotency_general_and_rate_limit(client):
-    payload = {'name': 'New Owner', 'email': 'lead@example.com', 'inquiryType': 'owner'}
+    payload = {'name': 'New Applicant', 'email': 'lead@example.com', 'applicantType': 'OTHER',
+               'phone': '+91 98765 43210', 'gender': 'PREFER_NOT_TO_SAY'}
     headers = {'Idempotency-Key': 'test-key-123456789'}
     a = client.post('/api/v1/inquiries/general', json=payload, headers=headers)
     b = client.post('/api/v1/inquiries/general', json=payload, headers=headers)
     assert a.status_code == b.status_code == 201
     assert a.json()['id'] == b.json()['id']
-    assert a.json()['propertyId'] == '' and a.json()['kind'] == 'owner'
+    assert a.json()['propertyId'] == '' and a.json()['kind'] == 'GENERAL' and a.json()['phone'] == '9876543210'
     assert client.post('/api/v1/inquiries/general', json=payload | {'name': 'Changed'}, headers=headers).status_code == 409
     for _ in range(8):
         response = client.post('/api/v1/inquiries/general', json=payload)
@@ -180,17 +183,14 @@ def test_tenant_crud_allocation_conflict_and_scope(setup):
     assert client.get(f"/api/v1/tenants/{first['id']}", headers=tenant_headers).status_code == 403
 
 
-def test_invitation_proof_and_self_service(setup, monkeypatch):
-    client, factory, *_ = setup
+def test_invitation_proof_and_self_service(setup):
+    client, _, sent, *_ = setup
     headers = admin(client)
     tenant = client.post('/api/v1/tenants', json=PROFILE | {'email': 'tenant@example.com'}, headers=headers).json()
     auth = authorization(sign_in(client))
     assert client.get('/api/v1/tenants/me', headers=auth).json() is None
-    sent = []
-    monkeypatch.setattr(tenants.email_service, 'send_tenant_link_email', lambda email, link: sent.append(link))
-    response = client.post(f"/api/v1/tenants/{tenant['id']}/invite", headers=headers)
-    assert response.status_code == 200, response.text
-    token = unquote(sent[0].split('tenant-link=')[1])
+    assert tenant['invitationStatus'] == 'SENT'
+    token = unquote(sent[0][1].split('tenant-link=')[1])
     wrong = authorization(sign_in(client, 'owner@example.com'))
     assert client.post('/api/v1/tenants/accept-invitation', json={'token': token}, headers=wrong).status_code == 400
     result = client.post('/api/v1/tenants/accept-invitation', json={'token': token}, headers=auth)
@@ -206,17 +206,20 @@ def test_invitation_proof_and_self_service(setup, monkeypatch):
 def test_provisioning_and_mail_failure(setup, monkeypatch):
     client, factory, sent, *_ = setup
     headers = admin(client)
-    tenant = client.post('/api/v1/tenants', json=PROFILE, headers=headers).json()
     def fail(*args):
         raise RuntimeError('SMTP unavailable')
-    monkeypatch.setattr(tenants.email_service, 'send_reset_email', fail)
-    assert client.post(f"/api/v1/tenants/{tenant['id']}/invite", headers=headers).status_code == 503
+    monkeypatch.setattr(tenants.email_service, 'send_staff_setup_email', fail)
+    tenant = client.post('/api/v1/tenants', json=PROFILE, headers=headers).json()
+    assert tenant['invitationStatus'] == 'FAILED'
+    assert client.post(f"/api/v1/tenants/{tenant['id']}/invite", headers=headers).json()['invitationStatus'] == 'RATE_LIMITED'
     with factory() as db:
-        assert db.scalar(select(User).where(User.email == PROFILE['email'])) is None
-    monkeypatch.setattr(tenants.email_service, 'send_reset_email', lambda email, link: sent.append((email, link)))
-    assert client.post(f"/api/v1/tenants/{tenant['id']}/invite", headers=headers).status_code == 200
+        assert db.scalar(select(User).where(User.email == PROFILE['email'])).password_setup_pending
+        db.execute(update(AuthEmailAttempt).values(created_at=now() - timedelta(minutes=2)))
+        db.commit()
+    monkeypatch.setattr(tenants.email_service, 'send_staff_setup_email', lambda email, link: sent.append((email, link)))
+    assert client.post(f"/api/v1/tenants/{tenant['id']}/invite", headers=headers).json()['invitationStatus'] == 'SENT'
     raw = sent[-1][1].split('#token=')[1]
-    assert client.post('/api/v1/auth/reset-password', json={'token': raw, 'new_password': 'NewSecurePassword123!'}).status_code == 200
+    assert client.post('/api/v1/auth/create-password', json={'token': raw, 'new_password': 'NewSecurePassword123!'}).status_code == 200
     auth = authorization(client.post('/api/v1/auth/login', json={'email': PROFILE['email'], 'password': 'NewSecurePassword123!'}))
     assert client.get('/api/v1/tenants/me', headers=auth).json()['id'] == tenant['id']
     privileged = client.post('/api/v1/tenants', json=PROFILE | {'email': 'admin@example.com'}, headers=headers).json()
@@ -235,15 +238,13 @@ def test_authenticated_conversion_links_only_tenant_identity(client):
     assert client.patch('/api/v1/tenants/me', json={'phone': '9876543210', 'email': 'different@example.com'}, headers=auth).status_code == 422
 
 
-def test_guest_inquiries_require_controlled_identity_link(setup, monkeypatch):
-    client, factory, *_ = setup
+def test_guest_inquiries_require_controlled_identity_link(setup):
+    client, _, sent, *_ = setup
     headers = admin(client)
     guest = client.post('/api/v1/inquiries', json=ROOM).json()
     tenant = client.post('/api/v1/tenants', json=PROFILE, headers=headers).json()
-    sent = []
-    monkeypatch.setattr(tenants.email_service, 'send_reset_email', lambda email, link: sent.append(link))
-    assert client.post(f"/api/v1/tenants/{tenant['id']}/invite", headers=headers).status_code == 200
-    assert client.post('/api/v1/auth/reset-password', json={'token': sent[0].split('#token=')[1], 'new_password': 'SecureMailboxPassword123!'}).status_code == 200
+    assert tenant['invitationStatus'] == 'SENT'
+    assert client.post('/api/v1/auth/create-password', json={'token': sent[0][1].split('#token=')[1], 'new_password': 'SecureMailboxPassword123!'}).status_code == 200
     auth = authorization(client.post('/api/v1/auth/login', json={'email': PROFILE['email'], 'password': 'SecureMailboxPassword123!'}))
     assert client.get('/api/v1/inquiries/me', headers=auth).json()['items'][0]['id'] == guest['id']
     assert client.get(f"/api/v1/inquiries/{guest['id']}", headers=auth).status_code == 200
@@ -311,4 +312,5 @@ def test_body_limits_pagination_and_production_boundary(client, monkeypatch):
     assert client.post('/api/v1/inquiries', json=ROOM).status_code == 201
     assert client.get('/api/v1/inquiries/availability').status_code == 200
     # General leads are independent of inventory and never create accounts/roles.
-    assert client.post('/api/v1/inquiries/general', json={'name': 'General Lead', 'email': 'general@example.com', 'inquiryType': 'staff'}).status_code == 201
+    assert client.post('/api/v1/inquiries/general', json={'name': 'General Lead', 'email': 'general@example.com',
+        'applicantType': 'STAFF_APPLICANT', 'phone': '9876543210', 'gender': 'OTHER'}).status_code == 201

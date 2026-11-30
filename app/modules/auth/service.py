@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.security import DUMMY_HASH, access_token, digest, now, password_hasher, random_token
 from app.db.session import get_session_factory
-from app.modules.auth import repository
+from app.modules.auth import mail_budget, repository
 from app.modules.auth.dependencies import unauthorized
 from app.modules.auth.models import AuthSession, PasswordResetToken, RefreshToken, User
 from app.modules.auth.schemas import PublicUser, SessionOutput, TokenOutput
@@ -37,7 +37,7 @@ def login(db: Session, email: str, password: str, remember: bool):
     # User lock serializes password changes and new sessions.
     user = repository.user_by_email(db, email, lock=True)
     valid, updated_hash = password_hasher.verify_and_update(password, user.password_hash if user else DUMMY_HASH)
-    if not user or not valid or not user.is_active:
+    if not user or not valid or not user.is_active or user.password_setup_pending:
         raise HTTPException(401, "Incorrect email or password.")
     if updated_hash:
         user.password_hash = updated_hash
@@ -62,7 +62,7 @@ def resolve_refresh(db: Session, raw: str):
     user = repository.lock_user(db, initial_session.user_id)
     session = db.scalar(select(AuthSession).where(AuthSession.id == token.session_id).with_for_update().execution_options(populate_existing=True))
     db.refresh(token)
-    if not user or not user.is_active or not session or session.revoked_at or session.expires_at <= now():
+    if not user or not user.is_active or user.password_setup_pending or not session or session.revoked_at or session.expires_at <= now():
         raise unauthorized()
     return user, session, token
 
@@ -96,33 +96,68 @@ def deliver_reset(email: str) -> None:
     try:
         with get_session_factory()() as db:
             user = repository.user_by_email(db, email, lock=True)
-            if not user or not user.is_active:
+            if not user or not user.is_active or user.password_setup_pending:
                 return
-            issued = now()
-            db.execute(update(PasswordResetToken).where(PasswordResetToken.user_id == user.id,
-                PasswordResetToken.used_at.is_(None)).values(used_at=issued))
-            raw = random_token()
-            db.add(PasswordResetToken(user_id=user.id, token_digest=digest(raw),
-                expires_at=issued + timedelta(minutes=get_settings().reset_token_expire_minutes)))
-            db.flush()
-            # Fragment keeps the token out of HTTP URLs, server access logs and referrers.
-            link = get_settings().frontend_url.rstrip("/") + "/reset-password#token=" + quote(raw, safe="")
-            email_service.send_reset_email(user.email, link)
-            db.commit()
+            send_password_link(db, user, 'PASSWORD_RESET')
     except Exception:
-        # Context close rolls back failed delivery, including invalidation of previous links.
         logger.warning("Password reset delivery failed")
 
 
-def reset_password(db: Session, raw: str, password: str) -> None:
+def send_password_link(db: Session, user: User, purpose: str) -> str:
+    setup = purpose == 'ACCOUNT_SETUP'
+    if not user.is_active or user.password_setup_pending != setup:
+        db.commit()
+        return 'NOT_ELIGIBLE'
+    email, user_id = user.email, user.id
+    attempt = mail_budget.reserve(db, email, 'INVITATION' if setup else 'RESET')
+    if not attempt:
+        db.commit()
+        return 'RATE_LIMITED'
+    settings = get_settings()
+    minutes = settings.account_setup_expire_minutes if setup else settings.reset_token_expire_minutes
+    raw = random_token()
+    token = PasswordResetToken(user_id=user_id, token_digest=digest(raw), purpose=purpose,
+        expires_at=now() + timedelta(minutes=minutes))
+    db.add(token)
+    db.commit()
+    path = '/create-password' if setup else '/reset-password'
+    link = settings.frontend_url.rstrip('/') + path + '#token=' + quote(raw, safe='')
+    sender = email_service.send_staff_setup_email if setup else email_service.send_reset_email
+    result = mail_budget.send(db, attempt, sender, email, link)
+    if result == 'FAILED':
+        token.used_at = now()
+    elif result == 'SENT':
+        db.execute(update(PasswordResetToken).where(PasswordResetToken.user_id == user_id,
+            PasswordResetToken.purpose == purpose, PasswordResetToken.created_at < token.created_at,
+            PasswordResetToken.used_at.is_(None)).values(used_at=now()))
+    db.commit()
+    return result
+
+
+def password_identity(db: Session, raw: str, purpose: str, *, lock=False):
     token = db.scalar(select(PasswordResetToken).where(PasswordResetToken.token_digest == digest(raw)))
     if not token:
-        raise HTTPException(400, "Reset link is invalid or expired.")
-    user = repository.lock_user(db, token.user_id)
-    db.refresh(token)
-    if not user or not user.is_active or token.used_at or token.expires_at <= now():
-        raise HTTPException(400, "Reset link is invalid or expired.")
+        raise HTTPException(400, 'Password link is invalid or expired.')
+    user = repository.lock_user(db, token.user_id) if lock else db.get(User, token.user_id)
+    if lock:
+        db.refresh(token)
+    if (not user or not user.is_active or user.password_setup_pending != (purpose == 'ACCOUNT_SETUP')
+            or token.purpose != purpose or token.used_at or token.expires_at <= now()):
+        raise HTTPException(400, 'Password link is invalid or expired.')
+    return user
+
+
+def setup_invitation_status(db, user):
+    usable = db.scalar(select(PasswordResetToken.id).where(PasswordResetToken.user_id == user.id,
+        PasswordResetToken.purpose == 'ACCOUNT_SETUP', PasswordResetToken.used_at.is_(None),
+        PasswordResetToken.expires_at > now()).limit(1))
+    return 'SENT' if usable else 'EXPIRED'
+
+
+def reset_password(db: Session, raw: str, password: str, purpose: str = 'PASSWORD_RESET') -> None:
+    user = password_identity(db, raw, purpose, lock=True)
     user.password_hash = password_hasher.hash(password)
+    user.password_setup_pending = False
     invalidate_credentials(db, user)
     db.commit()
 

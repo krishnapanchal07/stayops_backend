@@ -40,6 +40,11 @@ class ResetInput(NewPassword):
     token: str = Field(min_length=20, max_length=256)
 
 
+class PasswordLinkInput(Input):
+    token: str = Field(min_length=20, max_length=256)
+    purpose: Literal['ACCOUNT_SETUP', 'PASSWORD_RESET']
+
+
 class ChangePasswordInput(NewPassword):
     current_password: str = Field(min_length=1, max_length=128)
 
@@ -47,8 +52,6 @@ class ChangePasswordInput(NewPassword):
 class ProvisionInput(EmailInput):
     full_name: str = Field(min_length=1, max_length=120)
     role: RoleCode
-    password: str
-    _password = field_validator("password")(validate_password)
 
     @field_validator("full_name")
     @classmethod

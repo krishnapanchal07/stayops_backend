@@ -6,11 +6,11 @@ from uuid import UUID
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from conftest import PASSWORD, authorization, sign_in
 from app.core.security import now, password_hasher
-from app.modules.auth.models import AuthSession, PasswordResetToken, PropertyAssignment, User
+from app.modules.auth.models import AuthEmailAttempt, AuthSession, PasswordResetToken, PropertyAssignment, User
 from app.modules.staff import service
 from app.modules.staff.models import StaffLinkInvitation, StaffProfile
 from app.modules.staff.schemas import StaffCreate
@@ -38,10 +38,17 @@ def create(context, **changes):
     return response.json()
 
 
+def allow_resend(factory):
+    with factory() as db:
+        db.execute(update(AuthEmailAttempt).where(AuthEmailAttempt.category == 'INVITATION')
+                   .values(created_at=AuthEmailAttempt.created_at - timedelta(minutes=2)))
+        db.commit()
+
+
 def setup_password(context, email='sara@example.com'):
     client, _, _, sent = context
     raw = next(item[2].split('#token=')[1] for item in reversed(sent) if item[1] == email)
-    result = client.post('/api/v1/auth/reset-password', json={'token': raw, 'new_password': PASSWORD})
+    result = client.post('/api/v1/auth/create-password', json={'token': raw, 'new_password': PASSWORD})
     assert result.status_code == 200, result.text
     return raw
 
@@ -52,13 +59,14 @@ def test_create_setup_login_and_read(staff_setup):
     assert item['employeeCode'] == 'STF-1001'
     assert item['propertyNames'] == ['Sunrise PG'] and not item['accountLinkPending']
     assert sent[0][0:2] == ('setup', 'sara@example.com')
-    assert 'password' not in str(item).lower() and '#token=' not in str(item)
+    assert item['accountStatus'] == 'PENDING_PASSWORD_SETUP' and '#token=' not in str(item)
+    assert 'password_hash' not in item
     assert sign_in(client, 'sara@example.com').status_code == 401
     raw = setup_password(staff_setup)
     login = sign_in(client, 'sara@example.com')
     assert login.status_code == 200
     assert login.json()['role'] == 'WARDEN' and login.json()['user']['propertyIds'] == ['prop-sunrise']
-    assert client.post('/api/v1/auth/reset-password', json={'token': raw, 'new_password': PASSWORD}).status_code == 400
+    assert client.post('/api/v1/auth/create-password', json={'token': raw, 'new_password': PASSWORD}).status_code == 400
     assert client.get(f"/api/v1/staff/{item['id']}", headers=headers).json()['id'] == item['id']
     assert client.get('/api/v1/staff/summary', headers=headers).json() == {'total': 1, 'active': 1, 'inactive': 0, 'onLeave': 0}
     with factory() as db:
@@ -188,25 +196,29 @@ def test_permissions_and_complete_property_scope(staff_setup):
     assert client.get(f"/api/v1/staff/{item['id']}", headers=owner).status_code == 403
 
 
-def test_invitation_expiry_resend_and_delivery_rollback(staff_setup, monkeypatch):
+def test_invitation_expiry_resend_and_delivery_recovery(staff_setup, monkeypatch):
     client, factory, headers, sent = staff_setup
     def fail(*args):
         raise RuntimeError('SMTP failed')
     original = service.email_service.send_staff_setup_email
     monkeypatch.setattr(service.email_service, 'send_staff_setup_email', fail)
-    assert client.post('/api/v1/staff', json=PROFILE, headers=headers).status_code == 503
-    with factory() as db:
-        assert db.scalar(select(User).where(User.email == PROFILE['email'])) is None
-        assert db.scalar(select(func.count()).select_from(StaffProfile)) == 0
-    monkeypatch.setattr(service.email_service, 'send_staff_setup_email', original)
     item = create(staff_setup)
+    assert item['invitationStatus'] == 'FAILED'
+    with factory() as db:
+        assert db.scalar(select(User).where(User.email == PROFILE['email'])).password_setup_pending
+        assert db.scalar(select(func.count()).select_from(StaffProfile)) == 1
+    monkeypatch.setattr(service.email_service, 'send_staff_setup_email', original)
+    allow_resend(factory)
+    assert client.post(f"/api/v1/staff/{item['id']}/resend-invite", headers=headers).json()['invitationStatus'] == 'SENT'
     expired = sent[-1][2].split('#token=')[1]
     with factory() as db:
-        token = db.scalar(select(PasswordResetToken).where(PasswordResetToken.user_id == UUID(item['userId'])))
+        token = db.scalar(select(PasswordResetToken).where(PasswordResetToken.user_id == UUID(item['userId']),
+            PasswordResetToken.used_at.is_(None)))
         token.expires_at = now() - timedelta(seconds=1)
         db.commit()
-    assert client.post('/api/v1/auth/reset-password', json={'token': expired, 'new_password': PASSWORD}).status_code == 400
-    assert client.post(f"/api/v1/staff/{item['id']}/resend-invite", headers=headers).status_code == 200
+    assert client.post('/api/v1/auth/create-password', json={'token': expired, 'new_password': PASSWORD}).status_code == 400
+    allow_resend(factory)
+    assert client.post(f"/api/v1/staff/{item['id']}/resend-invite", headers=headers).json()['invitationStatus'] == 'SENT'
     setup_password(staff_setup)
     assert sign_in(client, 'sara@example.com').status_code == 200
 
@@ -217,7 +229,7 @@ def test_concurrent_creates_and_employee_codes(staff_setup):
         with factory() as db:
             user = db.scalar(select(User).where(User.email == 'admin@example.com'))
             try:
-                item = service.create(db, StaffCreate.model_validate(PROFILE | {'email': email}), user)
+                item, _ = service.create(db, StaffCreate.model_validate(PROFILE | {'email': email}), user)
                 return item.employee_code
             except HTTPException as exc:
                 db.rollback()
@@ -270,14 +282,16 @@ def test_pending_link_expiry_resend_and_email_failure_preserves_account(staff_se
         db.commit()
     auth = authorization(sign_in(client, 'existing@example.com'))
     assert client.post('/api/v1/staff/accept-invitation', json={'token': old}, headers=auth).status_code == 400
-    assert client.post(f"/api/v1/staff/{item['id']}/resend-invite", headers=headers).status_code == 200
+    allow_resend(factory)
+    assert client.post(f"/api/v1/staff/{item['id']}/resend-invite", headers=headers).json()['invitationStatus'] == 'SENT'
     valid = sent[-1][2].split('#staff-link=')[1]
     sender = service.email_service.send_staff_link_email
     def fail(*args):
         raise RuntimeError('SMTP unavailable')
     monkeypatch.setattr(service.email_service, 'send_staff_link_email', fail)
-    assert client.post(f"/api/v1/staff/{item['id']}/resend-invite", headers=headers).status_code == 503
-    # Failed resend rolls back token rotation, preserving the previously delivered link.
+    allow_resend(factory)
+    assert client.post(f"/api/v1/staff/{item['id']}/resend-invite", headers=headers).json()['invitationStatus'] == 'FAILED'
+    # A failed resend preserves the previously delivered link.
     assert client.post('/api/v1/staff/accept-invitation', json={'token': valid}, headers=auth).status_code == 200
     with factory() as db:
         assert db.get(User, UUID(account_id)).password_hash == original_hash
@@ -295,10 +309,13 @@ def test_on_leave_preserves_existing_disabled_login(staff_setup):
 def test_additive_migration_preserves_previous_phase_records(setup):
     from alembic import command
     from sqlalchemy import inspect, text
-    client, _, _, engine, config = setup
+    client, factory, _, engine, config = setup
     headers = authorization(sign_in(client, 'admin@example.com'))
-    assert client.post('/api/v1/inquiries/general', json={'name': 'Existing Lead', 'email': 'lead@example.com', 'inquiryType': 'owner'}).status_code == 201
-    assert client.post('/api/v1/tenants', json={'firstName': 'Existing', 'lastName': 'Tenant', 'email': 'kept@example.com', 'phone': '9123456789'}, headers=headers).status_code == 201
+    from app.modules.inquiries.models import Inquiry
+    with factory() as db:
+        db.add(Inquiry(kind='owner', email='lead@example.com', data={'fullName': 'Existing Lead'}, request_digest='old'))
+        db.commit()
+    assert client.post('/api/v1/tenants', json={'firstName': 'Existing', 'lastName': 'Tenant', 'email': 'tenant@example.com', 'phone': '9123456789'}, headers=headers).status_code == 201
     with engine.begin() as connection:
         config.attributes['connection'] = connection
         command.downgrade(config, '0002_inquiries_tenants')
@@ -308,6 +325,7 @@ def test_additive_migration_preserves_previous_phase_records(setup):
         command.upgrade(config, 'head')
         after = {name: connection.execute(text(f'SELECT count(*) FROM "{name}"')).scalar() for name in protected}
         assert before == after
+        assert connection.scalar(text("SELECT kind FROM inquiries WHERE email='lead@example.com'")) == 'owner'
         assert connection.scalar(text("SELECT count(*) FROM permissions WHERE id = 'FINANCE_REPORT_VIEW'")) == 1
         assert connection.scalar(text("SELECT count(*) FROM permissions WHERE id ~ '^(VISITOR|LEAVE|NOTICE|DOCUMENT|SUPPORT|AUDIT)_'")) == 0
         assert connection.scalar(text("SELECT count(*) FROM roles WHERE id='SECURITY'")) == 1

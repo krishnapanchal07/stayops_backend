@@ -19,9 +19,11 @@ def test_starttls_reset_email(monkeypatch):
     connection.starttls.assert_called_once()
     connection.login.assert_called_once()
     message = connection.send_message.call_args.args[0]
-    assert message["Subject"] == "Reset Your StayOps Password"
+    assert message["Subject"] == "StayOps - Reset your password"
     assert message["To"] == "tenant@example.com"
-    assert "expires" in message.get_content() and "ignore" in message.get_content()
+    plain = message.get_body(preferencelist=('plain',)).get_content()
+    assert "expires" in plain and "ignore" in plain
+    assert message.get_body(preferencelist=('html',)).get_content().count('https://stayops.example/reset-password') == 2
 
 
 @pytest.mark.parametrize("overrides", [

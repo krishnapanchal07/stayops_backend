@@ -16,11 +16,14 @@ class Inquiry(Base):
         ForeignKeyConstraint(['bed_id','room_id'], ['beds.id','beds.room_id'], name='fk_inquiries_bed_room_beds'),
         CheckConstraint("status IN ('SUBMITTED','CONTACTED','SHORTLISTED','APPROVED','CONVERTED','REJECTED','WITHDRAWN')", name='valid_status'),
         CheckConstraint('email = lower(trim(email))', name='email_normalized'),
-        CheckConstraint("(kind = 'ROOM' AND property_id IS NOT NULL AND room_id IS NOT NULL) OR (kind IN ('tenant','owner','staff') AND property_id IS NULL AND room_id IS NULL AND bed_id IS NULL)", name='kind_reference'),
+        CheckConstraint("(kind = 'ROOM' AND property_id IS NOT NULL AND room_id IS NOT NULL) OR (kind IN ('tenant','owner','staff','GENERAL') AND room_id IS NULL AND bed_id IS NULL AND (kind = 'GENERAL' OR property_id IS NULL))", name='kind_reference'),
+        CheckConstraint("applicant_type IN ('STUDENT','WORKING_PROFESSIONAL','STAFF_APPLICANT','OTHER')", name='applicant_type'),
         Index('uq_inquiries_open_target', 'email', 'room_id', func.coalesce(text('bed_id'), ''), unique=True, postgresql_where=text(OPEN)),
     )
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
     kind: Mapped[str] = mapped_column(String(16), default='ROOM')
+    applicant_type: Mapped[str | None] = mapped_column(String(24), index=True)
+    preferred_city: Mapped[str | None] = mapped_column(String(100), index=True)
     email: Mapped[str] = mapped_column(String(320), index=True)
     user_id: Mapped[UUID | None] = mapped_column(ForeignKey('users.id'), index=True)
     property_id: Mapped[str | None] = mapped_column(String(64), ForeignKey("properties.id"), index=True)

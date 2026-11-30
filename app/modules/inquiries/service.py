@@ -7,6 +7,8 @@ from app.core.security import digest, now
 from app.modules.auth.dependencies import ensure_property_access, trusted_property_ids
 from app.modules.inquiries.models import Inquiry, InquiryStatusEvent
 from app.modules.inventory import service as inventory
+from app.modules.properties.models import Property
+from app.modules.properties.service import public_scope
 
 TRANSITIONS = {
     'SUBMITTED': {'CONTACTED', 'REJECTED', 'WITHDRAWN'},
@@ -72,6 +74,7 @@ def event(db, item, status, user=None, note=None):
 def output(item, self_service=False):
     data = dict(item.data)
     return data | {'id': str(item.id), 'kind': item.kind, 'email': item.email,
+        'applicantType': item.applicant_type, 'preferredCity': item.preferred_city,
         'userId': str(item.user_id) if item.user_id else None,
         'propertyId': item.property_id or '', 'roomId': item.room_id or '', 'bedId': item.bed_id,
         'status': item.status, 'tenantId': str(item.tenant_id) if item.tenant_id else None,
@@ -96,12 +99,19 @@ def create(db, payload, user=None, key=None, general=False):
     if user and email != user.email:
         raise HTTPException(422, 'Use your account email for authenticated inquiries.')
     if general:
+        eligible = public_scope(select(Property.id, Property.name, Property.city))
+        preferred = db.execute(eligible.where(Property.id == payload.propertyId)).one_or_none() if payload.propertyId else None
+        if payload.propertyId and not preferred:
+            raise HTTPException(422, 'Select a publicly listed property.')
+        if payload.preferredCity and not db.scalar(public_scope(select(Property.id)).where(Property.city == payload.preferredCity).limit(1)):
+            raise HTTPException(422, 'Select an available location.')
+        if preferred and payload.preferredCity and preferred.city != payload.preferredCity:
+            raise HTTPException(422, 'Select a property in the preferred location.')
         first, _, last = payload.name.partition(' ')
-        data = {'firstName': first, 'lastName': last, 'fullName': payload.name, 'phone': '',
-            'propertyName': 'General inquiry', 'roomNumber': '', 'bedNumber': None,
-            'listingTitle': f'General {payload.inquiryType} inquiry', 'sharingType': None,
-            'monthlyRent': 0, 'preferredMoveIn': None, 'message': ''}
-        kind, property_id, room_id, bed_id = payload.inquiryType, None, None, None
+        data |= {'firstName': first, 'lastName': last, 'fullName': payload.name,
+            'propertyName': preferred.name if preferred else '', 'roomNumber': '', 'bedNumber': None,
+            'listingTitle': 'General inquiry', 'sharingType': None, 'monthlyRent': None}
+        kind, property_id, room_id, bed_id = 'GENERAL', payload.propertyId, None, None
     else:
         room, bed = inventory.selection(payload.roomId, payload.bedId, payload.propertyId, db=db)
         if user is None or user.role_id == 'TENANT':
@@ -117,6 +127,9 @@ def create(db, payload, user=None, key=None, general=False):
         if duplicate:
             raise HTTPException(409, 'You already have an open inquiry for this selection.')
     item = Inquiry(email=email, user_id=user.id if user else None, kind=kind, property_id=property_id,
+        applicant_type=payload.applicantType,
+        preferred_city=(payload.preferredCity or (preferred.city if preferred else None)) if general else
+            db.scalar(select(Property.city).where(Property.id == property_id)),
         room_id=room_id, bed_id=bed_id, data=data, status='SUBMITTED', idempotency_key=key, request_digest=fingerprint)
     db.add(item)
     db.flush()
@@ -136,26 +149,35 @@ def change(db, item, status, user, note=None):
     return item
 
 
-def convert(db, item, user, allocate):
+def convert(db, item, user, allocate, confirmed=None):
     from app.modules.tenants.models import Tenant
     from app.modules.tenants import service as tenants
     from app.modules.tenants.schemas import TenantWrite
     if item.status != 'APPROVED' or item.tenant_id:
         raise HTTPException(409, 'Only an approved, unconverted inquiry can be converted.')
-    if item.kind != 'ROOM':
-        raise HTTPException(422, 'General leads must be onboarded through Tenant Management.')
+    if item.kind != 'ROOM' and item.applicant_type not in {'STUDENT', 'WORKING_PROFESSIONAL'}:
+        raise HTTPException(422, 'Only accommodation inquiries can be converted.')
+    if item.kind != 'ROOM' and allocate:
+        raise HTTPException(422, 'Confirm an allocation using the tenant form.')
     serial_lock(db, 'tenant-email:' + item.email)
     if db.scalar(select(Tenant.id).where(Tenant.email == item.email)):
         raise HTTPException(409, 'A tenant profile already exists for this email.')
     data = item.data
-    values = TenantWrite(firstName=data['firstName'], lastName=data['lastName'], email=item.email,
-        phone=data['phone'], propertyId=item.property_id, roomId=item.room_id if allocate else None,
-        bedId=item.bed_id if allocate else None, moveInDate=data.get('preferredMoveIn'), source='INQUIRY')
+    if confirmed:
+        if confirmed.email != item.email or allocate:
+            raise HTTPException(422, 'Use the inquiry email and one allocation method.')
+        values = confirmed.model_copy(update={'source': 'INQUIRY'})
+    elif item.kind == 'ROOM':
+        values = TenantWrite(firstName=data['firstName'], lastName=data['lastName'], email=item.email,
+            phone=data['phone'], propertyId=item.property_id, roomId=item.room_id if allocate else None,
+            bedId=item.bed_id if allocate else None, moveInDate=data.get('preferredMoveIn'), source='INQUIRY')
+    else:
+        raise HTTPException(422, 'Confirm the tenant details before conversion.')
     if allocate and not item.bed_id:
         raise HTTPException(422, 'Select a specific bed before allocation.')
     tenant = tenants.create(db, values, user, commit=False, inquiry=item)
     item.tenant_id = tenant.id
-    event(db, item, 'CONVERTED', user, 'Converted with allocation.' if allocate else 'Converted without allocation.')
-    db.commit()
+    event(db, item, 'CONVERTED', user, 'Converted with allocation.' if tenant.bed_id else 'Converted without allocation.')
+    tenant_output = tenants.finish_creation(db, tenant, user)
     db.refresh(item)
-    return {'inquiry': output(item), 'tenant': tenants.output(tenant)}
+    return {'inquiry': output(item), 'tenant': tenant_output}

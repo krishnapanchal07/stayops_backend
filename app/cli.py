@@ -8,7 +8,7 @@ from sqlalchemy import delete, select
 from app.core.security import now, password_hasher
 from app.db.session import get_session_factory
 from app.modules.auth.models import AuthSession, PasswordResetToken, User
-from app.modules.auth.schemas import ProvisionInput
+from app.modules.auth.schemas import ProvisionInput, validate_password
 from app.modules.auth.seed import seed_roles
 from app.modules.properties import models as property_models  # register assignment FK
 
@@ -34,9 +34,9 @@ def main() -> None:
                 password = getpass("Password (12-128 characters, letter and number): ")
                 if password != getpass("Confirm password: "):
                     raise SystemExit("Passwords do not match.")
-                record = ProvisionInput(full_name=name, email=email, password=password, role="SUPER_ADMIN")
+                record = ProvisionInput(full_name=name, email=email, role="SUPER_ADMIN")
                 db.add(User(full_name=record.full_name, email=str(record.email), role_id=record.role,
-                            password_hash=password_hasher.hash(record.password)))
+                            password_hash=password_hasher.hash(validate_password(password))))
         db.commit()
     print("Completed.")
 

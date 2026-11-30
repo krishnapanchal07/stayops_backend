@@ -81,3 +81,8 @@ class CheckoutInput(Input):
 
 class AcceptInvitation(Input):
     token: str = Field(min_length=20, max_length=256)
+
+
+class ConvertInput(Input):
+    allocateBed: bool = False
+    tenant: TenantWrite | None = None

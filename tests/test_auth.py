@@ -35,7 +35,7 @@ def test_health_and_migrations(setup):
     assert client.get("/api/v1/health").json()["database"] == "ok"
     with engine.connect() as connection:
         assert connection.execute(text("SELECT version() ")).scalar().startswith("PostgreSQL 18")
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0008_complaints"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0009_inquiry_accounts"
         assert compare_metadata(MigrationContext.configure(connection), Base.metadata) == []
     with factory() as db:
         assert db.scalar(select(func.count()).select_from(Role)) == 7
@@ -125,19 +125,33 @@ def test_expired_and_wrong_type_jwt(client):
         assert client.get(BASE + "/me", headers={"Authorization": "Bearer " + invalid}).status_code == 401
 
 
-def test_role_permission_and_privilege_escalation(client):
+def test_role_permission_and_privilege_escalation(setup):
+    client, _, sent, *_ = setup
     tenant = authorization(sign_in(client))
     assert client.get("/test/admin", headers=tenant).status_code == 403
     assert client.get("/test/permission", headers=tenant).status_code == 403
-    payload = {"full_name": "Attacker", "email": "attacker@example.com", "password": PASSWORD, "role": "SUPER_ADMIN"}
+    payload = {"full_name": "Attacker", "email": "attacker@example.com", "role": "SUPER_ADMIN"}
     assert client.post(BASE + "/users", json=payload).status_code == 401
     assert client.post(BASE + "/users", json=payload, headers=tenant).status_code == 403
     assert client.patch(BASE + "/me", json={"name": "Attacker", "role": "SUPER_ADMIN"}, headers=tenant).status_code == 422
     admin = authorization(sign_in(client, "admin@example.com"))
     assert client.get("/test/admin", headers=admin).status_code == 200
     assert client.get("/test/permission", headers=admin).status_code == 200
-    assert client.post(BASE + "/users", json=payload, headers=admin).status_code == 201
+    assert client.post(BASE + "/users", json=payload | {'password': PASSWORD}, headers=admin).status_code == 422
+    result = client.post(BASE + "/users", json=payload, headers=admin)
+    assert result.status_code == 201 and result.json()['invitationStatus'] == 'SENT'
     assert client.post(BASE + "/users", json=payload, headers=admin).status_code == 409
+    assert sign_in(client, payload['email']).status_code == 401
+    raw = reset_token(sent)
+    validation = {'token': raw, 'purpose': 'ACCOUNT_SETUP'}
+    assert client.post(BASE + '/password-link/validate', json=validation).json() == {'email': payload['email']}
+    assert client.post(BASE + '/password-link/validate', json=validation | {'purpose': 'PASSWORD_RESET'}).status_code == 400
+    change = {'token': raw, 'new_password': PASSWORD}
+    assert client.post(BASE + '/reset-password', json=change).status_code == 400
+    assert client.post(BASE + '/create-password', json=change | {'email': 'tenant@example.com'}).status_code == 422
+    assert client.post(BASE + '/create-password', json=change).status_code == 200
+    assert client.post(BASE + '/create-password', json=change).status_code == 400
+    assert sign_in(client, payload['email']).status_code == 200
 
 
 def test_resource_scopes(setup):
@@ -243,7 +257,7 @@ def test_expired_invalid_and_superseded_reset(setup):
     assert client.post(BASE + "/reset-password", json=payload | {"token": reset_token(sent)}).status_code == 400
 
 
-def test_smtp_failure_rolls_back(setup, monkeypatch):
+def test_smtp_failure_preserves_previous_reset(setup, monkeypatch):
     client, factory, sent, *_ = setup
     client.post(BASE + "/forgot-password", json={"email": "tenant@example.com"})
     previous = reset_token(sent)
@@ -252,7 +266,8 @@ def test_smtp_failure_rolls_back(setup, monkeypatch):
     monkeypatch.setattr("app.modules.auth.service.email_service.send_reset_email", failure)
     assert client.post(BASE + "/forgot-password", json={"email": "tenant@example.com"}).status_code == 202
     with factory() as db:
-        assert db.scalar(select(func.count()).select_from(PasswordResetToken)) == 1
+        assert db.scalar(select(func.count()).select_from(PasswordResetToken)
+            .where(PasswordResetToken.used_at.is_(None))) == 1
     assert client.post(BASE + "/reset-password", json={"token": previous, "new_password": "Another-password-123"}).status_code == 200
 
 

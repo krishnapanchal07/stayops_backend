@@ -36,7 +36,7 @@ def listing(db: Session = Depends(get_db), user=Depends(require_permission('TENA
 
 @router.post('', status_code=201, dependencies=[Depends(require_trusted_origin)])
 def create(payload: TenantWrite, db: Session = Depends(get_db), user=Depends(require_permission('TENANT_CREATE'))):
-    return service.output(service.create(db, payload, user))
+    return service.finish_creation(db, service.create(db, payload, user, commit=False), user)
 
 
 @router.get('/summary')
@@ -74,7 +74,8 @@ def accept(payload: AcceptInvitation, request: Request, db: Session = Depends(ge
 
 @router.get('/{tenant_id}')
 def detail(tenant_id: UUID, db: Session = Depends(get_db), user=Depends(require_permission('TENANT_VIEW'))):
-    return service.output(service.get(db, tenant_id, user))
+    item = service.get(db, tenant_id, user)
+    return service.output(item) | (service.account_details(db, item) if user.role_id != 'TENANT' else {})
 
 
 @router.patch('/{tenant_id}', dependencies=[Depends(require_trusted_origin)])

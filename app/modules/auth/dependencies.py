@@ -31,7 +31,7 @@ def get_current_user(credentials: HTTPAuthorizationCredentials | None = Depends(
     if not session or session.user_id != user_id or session.revoked_at or session.expires_at <= now():
         raise unauthorized()
     user = db.get(User, user_id)
-    if not user or not user.is_active:
+    if not user or not user.is_active or user.password_setup_pending:
         raise unauthorized()
     return user
 

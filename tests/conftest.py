@@ -118,6 +118,8 @@ def setup(postgres_url, monkeypatch):
 
     sent = []
     monkeypatch.setattr(service.email_service, "send_reset_email", lambda email, link: sent.append((email, link)))
+    for sender in ('send_staff_setup_email', 'send_staff_link_email', 'send_tenant_link_email'):
+        monkeypatch.setattr(service.email_service, sender, lambda email, link: sent.append((email, link)))
     with TestClient(app, headers=HEADERS) as client:
         yield client, factory, sent, engine, config
     engine.dispose()

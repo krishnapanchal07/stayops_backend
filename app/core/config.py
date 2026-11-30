@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = Field(15, ge=1, le=60)
     refresh_token_expire_days: int = Field(7, ge=1, le=30)
     reset_token_expire_minutes: int = Field(20, ge=1, le=30)
+    account_setup_expire_minutes: int = Field(1440, ge=15, le=10080)
+    smtp_daily_send_limit: int = Field(50, ge=1)
+    invitation_resend_cooldown_seconds: int = Field(60, ge=60)
+    invitation_resend_max_per_hour: int = Field(3, ge=1, le=3)
+    password_reset_max_per_account_per_hour: int = Field(3, ge=1, le=3)
     cookie_secure: bool = False
     cookie_samesite: Literal["lax", "strict", "none"] = "lax"
     smtp_host: str = ""

@@ -56,7 +56,8 @@ def listing(db: Session = Depends(get_db), user=Depends(require_permission('STAF
 @router.post('', status_code=201, dependencies=[Depends(require_trusted_origin)])
 def create(payload: StaffCreate, request: Request, db: Session = Depends(get_db), user=Depends(provisioner)):
     limiter.auth(request, 'staff-create', str(payload.email))
-    return service.output(service.create(db, payload, user))
+    item, delivery = service.create(db, payload, user)
+    return service.output(item) | service.account_details(db, item) | {'invitationStatus': delivery}
 
 
 @router.get('/summary')
@@ -87,7 +88,8 @@ def accept(payload: AcceptInvitation, request: Request, db: Session = Depends(ge
 
 @router.get('/{staff_id}')
 def detail(staff_id: UUID, db: Session = Depends(get_db), user=Depends(require_permission('STAFF_VIEW'))):
-    return service.output(service.get(db, staff_id, user))
+    item = service.get(db, staff_id, user)
+    return service.output(item) | service.account_details(db, item)
 
 
 @router.patch('/{staff_id}', dependencies=[Depends(require_trusted_origin)])
@@ -121,6 +123,6 @@ def resend(staff_id: UUID, request: Request, db: Session = Depends(get_db), user
     limiter.auth(request, 'staff-resend', item.user.email)
     if item.link_confirmed and not item.user.is_active:
         raise HTTPException(409, 'Activate the staff account before sending another setup invitation.')
-    service.send_invitation(db, item)
-    db.commit()
-    return {'message': 'Staff invitation sent.'}
+    if item.link_confirmed and not item.user.password_setup_pending:
+        raise HTTPException(409, 'This account already has a configured password.')
+    return {'invitationStatus': service.send_invitation(db, item)}

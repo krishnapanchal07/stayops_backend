@@ -8,7 +8,8 @@ from sqlalchemy import delete, select
 from app.core.config import get_settings
 from app.core.security import digest, now, password_hasher, random_token
 from app.modules.auth.dependencies import ensure_property_access
-from app.modules.auth.models import PasswordResetToken, User
+from app.modules.auth.models import User
+from app.modules.auth import mail_budget, service as auth_service
 from app.modules.inquiries.service import access, serial_lock
 from app.modules.inventory import service as inventory
 from app.modules.tenants.models import Occupancy, Tenant, TenantActivity, TenantInvitation
@@ -209,48 +210,81 @@ def update(db, item, patch, user):
     return item
 
 
+def account_details(db, item):
+    account = db.get(User, item.user_id) if item.user_id else None
+    if account:
+        state = 'DISABLED' if not account.is_active else (
+            'PENDING_PASSWORD_SETUP' if account.password_setup_pending else 'CONFIGURED')
+    else:
+        state = 'LINK_PENDING' if db.scalar(select(TenantInvitation.id).where(
+            TenantInvitation.tenant_id == item.id, TenantInvitation.used_at.is_(None),
+            TenantInvitation.expires_at > now()).limit(1)) else 'NOT_PROVISIONED'
+    delivery = mail_budget.invitation_status(db, item.email)
+    if delivery == 'SENT' and state == 'PENDING_PASSWORD_SETUP':
+        delivery = auth_service.setup_invitation_status(db, account)
+    return {'accountStatus': state, 'invitationStatus': delivery}
+
+
 def invite(db, item, admin):
-    # Restricted provisioning uses the existing users and password-reset infrastructure.
+    if admin.role_id != 'SUPER_ADMIN':
+        raise HTTPException(403, 'Only the Super Admin may invite accounts.')
     serial_lock(db, 'account-email:' + item.email)
     account = db.scalar(select(User).where(User.email == item.email).with_for_update())
     if account and (account.role_id != 'TENANT' or not account.is_active):
         raise HTTPException(409, 'This email belongs to an account that cannot be linked.')
     if account and db.scalar(select(Tenant.id).where(Tenant.user_id == account.id, Tenant.id != item.id)):
         raise HTTPException(409, 'This account is already linked to another tenant.')
-    if account and item.user_id and item.user_id != account.id:
+    if item.user_id and (not account or item.user_id != account.id):
         raise HTTPException(409, 'Tenant is linked to another account.')
     if not account:
         account = User(full_name=f"{item.data['firstName']} {item.data['lastName']}", email=item.email,
-            role_id='TENANT', password_hash=password_hasher.hash(random_token()))
+            role_id='TENANT', password_hash=password_hasher.hash(random_token()), password_setup_pending=True)
         db.add(account)
         db.flush()
-        # New account has an unguessable password; only mailbox possession enables sign-in.
         item.user_id = account.id
-    raw = random_token()
     if item.user_id == account.id:
-        # Reuse the existing single-use, expiring password setup/reset path.
-        from sqlalchemy import update as sql_update
-        db.execute(sql_update(PasswordResetToken).where(PasswordResetToken.user_id == account.id,
-            PasswordResetToken.used_at.is_(None)).values(used_at=now()))
-        db.add(PasswordResetToken(user_id=account.id, token_digest=digest(raw),
-            expires_at=now() + timedelta(minutes=get_settings().reset_token_expire_minutes)))
-        link = get_settings().frontend_url.rstrip('/') + '/reset-password#token=' + quote(raw, safe='')
-        sender = email_service.send_reset_email
+        result = auth_service.send_password_link(db, account, 'ACCOUNT_SETUP')
+    elif account.password_setup_pending:
+        raise HTTPException(409, 'This pending account is not linked to this tenant.')
     else:
-        db.execute(delete(TenantInvitation).where(TenantInvitation.tenant_id == item.id))
-        db.add(TenantInvitation(tenant_id=item.id, email=item.email, token_digest=digest(raw),
-            expires_at=now() + timedelta(minutes=20)))
+        attempt = mail_budget.reserve(db, item.email, 'INVITATION')
+        if not attempt:
+            db.commit()
+            return {'invitationStatus': 'RATE_LIMITED'}
+        raw = random_token()
+        invitation = TenantInvitation(tenant_id=item.id, email=item.email, token_digest=digest(raw),
+            expires_at=now() + timedelta(minutes=20))
+        db.add(invitation)
+        db.commit()
         link = get_settings().frontend_url.rstrip('/') + '/tenant/profile#tenant-link=' + quote(raw, safe='')
-        sender = email_service.send_tenant_link_email
-    db.flush()
-    try:
-        sender(item.email, link)
-    except Exception:
-        db.rollback()
-        raise HTTPException(503, 'Invitation delivery failed. Please retry.') from None
-    activity(db, item, admin, 'Invitation sent', 'Account invitation delivered to the tenant mailbox.')
+        result = mail_budget.send(db, attempt, email_service.send_tenant_link_email, item.email, link)
+        if result == 'FAILED':
+            invitation.used_at = now()
+        elif result == 'SENT':
+            from sqlalchemy import update as sql_update
+            db.execute(sql_update(TenantInvitation).where(TenantInvitation.tenant_id == item.id,
+                TenantInvitation.expires_at < invitation.expires_at,
+                TenantInvitation.used_at.is_(None)).values(used_at=now()))
+        db.commit()
+    return {'invitationStatus': result, 'message': 'Invitation accepted by SMTP.' if result == 'SENT' else
+            'Invitation was not confirmed. Check the delivery status before retrying.'}
+
+
+def finish_creation(db, item, admin):
+    if admin.role_id != 'SUPER_ADMIN':
+        db.commit()
+        return output(item) | {'accountStatus': 'NOT_PROVISIONED', 'invitationStatus': 'ADMIN_REQUIRED'}
+    # Save onboarding and allocation before contacting SMTP. Incompatible email
+    # associations are reported without changing the existing account.
     db.commit()
-    return {'message': 'Account invitation sent.'}
+    try:
+        delivery = invite(db, item, admin)
+    except HTTPException as exc:
+        db.rollback()
+        if exc.status_code != 409:
+            raise
+        delivery = {'invitationStatus': 'ACCOUNT_CONFLICT'}
+    return output(item) | account_details(db, item) | delivery
 
 
 def accept(db, user, token):

@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import Boolean, CheckConstraint, Column, DateTime, ForeignKey, String, Table, Text, Uuid, func
+from sqlalchemy import Boolean, CheckConstraint, Column, DateTime, ForeignKey, Index, String, Table, Text, Uuid, func, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -34,6 +34,7 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255))
     role_id: Mapped[str] = mapped_column(ForeignKey("roles.id"), index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    password_setup_pending: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text('false'))
     avatar: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now, server_default=func.now())
@@ -70,9 +71,25 @@ class RefreshToken(Base):
 
 class PasswordResetToken(Base):
     __tablename__ = "password_reset_tokens"
+    __table_args__ = (CheckConstraint("purpose IN ('PASSWORD_RESET','ACCOUNT_SETUP')", name='purpose'),)
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     token_digest: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    purpose: Mapped[str] = mapped_column(String(16), default='PASSWORD_RESET', server_default='PASSWORD_RESET')
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AuthEmailAttempt(Base):
+    __tablename__ = 'auth_email_attempts'
+    __table_args__ = (
+        CheckConstraint("category IN ('INVITATION','RESET')", name='category'),
+        CheckConstraint("status IN ('SENDING','SENT','FAILED','UNCERTAIN')", name='status'),
+        Index('ix_auth_email_attempts_recipient_category_created', 'recipient_digest', 'category', 'created_at'),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    recipient_digest: Mapped[str] = mapped_column(String(64))
+    category: Mapped[str] = mapped_column(String(12))
+    status: Mapped[str] = mapped_column(String(12), default='SENDING')
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)

@@ -8,9 +8,9 @@ from sqlalchemy import delete, exists, not_, select, text, update
 
 from app.core.config import get_settings
 from app.core.security import digest, now, password_hasher, random_token
-from app.modules.auth import repository, service as auth_service
+from app.modules.auth import mail_budget, repository, service as auth_service
 from app.modules.auth.dependencies import ensure_property_access, trusted_property_ids
-from app.modules.auth.models import PasswordResetToken, PropertyAssignment, User
+from app.modules.auth.models import PropertyAssignment, User
 from app.modules.inventory import service as inventory
 from app.modules.staff.models import StaffLinkInvitation, StaffProfile
 from app.modules.staff.schemas import Assignments, StaffFields
@@ -110,39 +110,58 @@ def change_status(db, item, status):
     # ON_LEAVE preserves login and does not revoke active sessions.
 
 
+def account_details(db, item):
+    account = item.user
+    state = ('LINK_PENDING' if not item.link_confirmed else 'DISABLED' if not account.is_active else
+             'PENDING_PASSWORD_SETUP' if account.password_setup_pending else 'CONFIGURED')
+    delivery = mail_budget.invitation_status(db, account.email)
+    if delivery == 'SENT' and state == 'PENDING_PASSWORD_SETUP':
+        delivery = auth_service.setup_invitation_status(db, account)
+    elif delivery == 'SENT' and state == 'LINK_PENDING' and item.invitation.expires_at <= now():
+        delivery = 'EXPIRED'
+    return {'accountStatus': state, 'invitationStatus': delivery}
+
+
 def send_invitation(db, item, properties=None):
-    raw = random_token()
+    if item.link_confirmed:
+        return auth_service.send_password_link(db, item.user, 'ACCOUNT_SETUP')
     settings = get_settings()
-    expiry = now() + timedelta(minutes=settings.reset_token_expire_minutes)
-    if not item.link_confirmed:
-        invitation = item.invitation
-        if invitation is None:
-            invitation = StaffLinkInvitation(staff_id=item.id, proposed_property_ids=properties, expected_role=item.user.role_id)
-            db.add(invitation)
-        invitation.token_digest, invitation.expires_at, invitation.used_at = digest(raw), expiry, None
-        link = settings.frontend_url.rstrip('/') + PROFILE_PATHS[item.user.role_id] + '#staff-link=' + quote(raw, safe='')
-        sender = email_service.send_staff_link_email
-    else:
-        db.execute(update(PasswordResetToken).where(PasswordResetToken.user_id == item.user_id,
-            PasswordResetToken.used_at.is_(None)).values(used_at=now()))
-        db.add(PasswordResetToken(user_id=item.user_id, token_digest=digest(raw), expires_at=expiry))
-        link = settings.frontend_url.rstrip('/') + '/reset-password#token=' + quote(raw, safe='')
-        sender = email_service.send_staff_setup_email
-    db.flush()
-    try:
-        sender(item.user.email, link)
-    except Exception:
-        db.rollback()
-        raise HTTPException(503, 'Staff invitation delivery failed. No changes were saved; please retry.') from None
+    invitation = item.invitation
+    previous = (invitation.token_digest, invitation.expires_at, invitation.used_at) if invitation else None
+    raw = random_token()
+    if invitation is None:
+        invitation = StaffLinkInvitation(staff_id=item.id, proposed_property_ids=properties, expected_role=item.user.role_id,
+            token_digest=digest(random_token()), expires_at=now(), used_at=now())
+        db.add(invitation)
+    email = item.user.email
+    attempt = mail_budget.reserve(db, email, 'INVITATION')
+    if not attempt:
+        db.commit()
+        return 'RATE_LIMITED'
+    invitation.token_digest, invitation.expires_at, invitation.used_at = (
+        digest(raw), now() + timedelta(minutes=settings.reset_token_expire_minutes), None)
+    db.commit()
+    link = settings.frontend_url.rstrip('/') + PROFILE_PATHS[item.user.role_id] + '#staff-link=' + quote(raw, safe='')
+    result = mail_budget.send(db, attempt, email_service.send_staff_link_email, email, link)
+    if result == 'FAILED':
+        current = db.scalar(select(StaffLinkInvitation).where(StaffLinkInvitation.id == invitation.id)
+            .with_for_update().execution_options(populate_existing=True))
+        if current.token_digest == digest(raw) and current.used_at is None:
+            if previous:
+                current.token_digest, current.expires_at, current.used_at = previous
+            else:
+                current.used_at = now()
+    db.commit()
+    return result
 
 
 def create(db, values, admin):
     # Serialize the absent-account case; unique indexes also guard other writers.
-    db.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': int(digest('staff-email:' + str(values.email))[:15], 16)})
+    db.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': int(digest('account-email:' + str(values.email))[:15], 16)})
     validate_assignments(admin, values.propertyIds)
     account = repository.user_by_email(db, str(values.email), lock=True)
     if account:
-        if account.role_id != values.role or account.role_id not in STAFF_ROLES or not account.is_active:
+        if account.role_id != values.role or account.role_id not in STAFF_ROLES or not account.is_active or account.password_setup_pending:
             raise HTTPException(409, 'This email belongs to an incompatible or disabled account.')
         if db.scalar(select(StaffProfile.id).where(StaffProfile.user_id == account.id)) or db.scalar(select(Tenant.id).where(Tenant.user_id == account.id)):
             raise HTTPException(409, 'This account is already linked to a profile.')
@@ -153,7 +172,7 @@ def create(db, values, admin):
     new_account = account is None
     if new_account:
         account = User(full_name=f'{values.firstName} {values.lastName}', email=str(values.email), role_id=values.role,
-            password_hash=password_hasher.hash(random_token()), is_active=values.status != 'INACTIVE', avatar=values.profileImage or None)
+            password_hash=password_hasher.hash(random_token()), password_setup_pending=True, is_active=values.status != 'INACTIVE', avatar=values.profileImage or None)
         db.add(account)
         db.flush()
         replace_assignments(db, account, values.propertyIds)
@@ -161,17 +180,16 @@ def create(db, values, admin):
     apply_fields(item, values, identity=new_account)
     db.add(item)
     db.flush()
-    send_invitation(db, item, values.propertyIds)
-    db.commit()
+    delivery = send_invitation(db, item, values.propertyIds)
     db.refresh(item)
-    return item
+    return item, delivery
 
 
 def candidate(db, email):
     account = repository.user_by_email(db, email)
     if not account:
         raise HTTPException(404, 'No existing account was found. Create a new staff account.')
-    if account.role_id not in STAFF_ROLES or not account.is_active or db.scalar(select(StaffProfile.id).where(StaffProfile.user_id == account.id)) or db.scalar(select(Tenant.id).where(Tenant.user_id == account.id)):
+    if account.role_id not in STAFF_ROLES or not account.is_active or account.password_setup_pending or db.scalar(select(StaffProfile.id).where(StaffProfile.user_id == account.id)) or db.scalar(select(Tenant.id).where(Tenant.user_id == account.id)):
         raise HTTPException(409, 'This account cannot be linked to a new staff profile.')
     return {'id': str(account.id), 'name': account.full_name, 'email': account.email, 'role': account.role_id}
 

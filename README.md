@@ -7,6 +7,63 @@ Alembic, Argon2id (pwdlib), and PyJWT. The API serves the existing React app
 with role-based authentication, inquiries, tenants, staff, properties, inventory,
 public PG discovery, finance, complaints, and maintenance.
 
+## Phase 7 inquiries and account setup
+
+The public `POST /api/v1/inquiries/general` call records a lead and never sends
+email or provisions access. It requires a name, email, Indian mobile number,
+gender choice, and applicant type. The phone is stored as ten national digits.
+Students and working professionals can specify a location, PG, and move-in
+date. Staff applicants can specify a work location and job preference. Other
+applicants use the shared contact fields and optional message. The server rejects
+incompatible preferences and verifies any selected property is publicly listed.
+The room-specific endpoint preserves canonical room and bed IDs and accepts the
+new gender and accommodation applicant fields. Legacy room payloads remain valid.
+
+| API | Phase 7 behavior |
+| --- | --- |
+| `GET /api/v1/inquiries/options/locations` | Cities from eligible public properties |
+| `GET /api/v1/inquiries/options/properties?city=...` | Public property identifiers and names for the city |
+| `GET /api/v1/inquiries` | Scoped, paginated query by name, email, phone, status, applicant type, city, and property |
+| `POST /api/v1/inquiries/{id}/convert` | Convert an approved accommodation lead using confirmed tenant fields. An authorized operator chooses any allocation |
+| `POST /api/v1/auth/users` | Super Admin provisions a pending account and initiates its setup invitation |
+| `POST /api/v1/auth/users/{id}/resend-invite` | Super Admin retries setup for eligible pending accounts |
+| `POST /api/v1/auth/password-link/validate` | Validate a token and its stated purpose without consuming it |
+| `POST /api/v1/auth/create-password` and `/api/v1/auth/reset-password` | Complete setup or recovery using a purpose-bound token and the new password |
+
+Super Admin tenant creation and conversion automatically attempt account setup
+or mailbox verification for a compatible existing account. Other authorized
+operators can create tenant profiles and leave invitation sending to a Super
+Admin. Staff creation retains the existing role and property checks. Existing
+accounts keep their passwords, roles, and scope until authorized profile linking
+is confirmed by the signed-in mailbox owner. Disabled and pending setup accounts
+cannot log in. The interactive first Super Admin bootstrap is unchanged.
+
+Setup and recovery reuse the hashed, single-use token table but require distinct
+purposes. Setup expires after 24 hours by default, and recovery uses the existing
+20-minute default. Email links use fragments. Link validation returns the
+token-bound email. Password completion revokes applicable sessions and links.
+Already-issued legacy links retain their recovery purpose. Existing accounts keep
+their current access flags and hashes because the old schema did not reliably
+identify pending password setup. Pending accounts created in Phase 7 request a
+replacement setup link from an authorized administrator.
+
+SMTP runs after profile and token persistence. Failed sends preserve onboarding
+and allocations. Authorized managers see delivery status and can resend. The
+PostgreSQL email budget reserves an attempt before SMTP, defaults to 50 attempts
+per rolling 24 hours, and counts failed and uncertain attempts. Invitations
+default to a 60-second cooldown and three attempts per hour per email. Password
+recovery has a three-attempt hourly limit per account and retains its generic
+public response. These settings are application safeguards, independent of Gmail
+quotas. Use the example environment variable names in `.env.example`.
+
+Migration `0009_inquiry_accounts` preserves existing inquiry records and adds
+nullable preference columns, account setup state, token purpose, and an outbound
+email attempt table. The local migration preserved counts across 34 existing
+tables and compared password hashes, roles, and enablement for three accounts.
+Alembic found no schema drift. Backend verification passed 125 pytest tests and
+`pip check`. Automated tests capture SMTP. For live QA, Gmail accepted one
+authorized generic test message. Mailbox receipt was not independently verified.
+
 ## Phase 6 complaint and maintenance operations
 
 Migration `0008_complaints` adds `complaints`, `complaint_comments`,
