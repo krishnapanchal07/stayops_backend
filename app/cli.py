@@ -2,6 +2,7 @@ from app.modules.inventory import models as inventory_models
 """Run from Backend: python -m app.cli seed | bootstrap | cleanup"""
 import argparse
 from getpass import getpass
+from pathlib import Path
 
 from sqlalchemy import delete, select
 
@@ -15,8 +16,24 @@ from app.modules.properties import models as property_models  # register assignm
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="StayOps authentication administration")
-    parser.add_argument("command", choices=["seed", "bootstrap", "cleanup"])
-    command = parser.parse_args().command
+    parser.add_argument("command", choices=["seed", "bootstrap", "cleanup", "seed-realistic-data"])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--dry-run', action='store_true')
+    mode.add_argument('--apply', action='store_true')
+    mode.add_argument('--backup', action='store_true')
+    mode.add_argument('--verify-logins', action='store_true')
+    mode.add_argument('--audit', action='store_true')
+    parser.add_argument('--database')
+    parser.add_argument('--backup-report', type=Path)
+    parser.add_argument('--archive-obsolete', action='store_true')
+    args = parser.parse_args()
+    command = args.command
+    if command == 'seed-realistic-data':
+        from app.phase9 import run
+        run(args)
+        return
+    if args.dry_run or args.apply or args.backup or args.verify_logins or args.audit or args.database or args.backup_report or args.archive_obsolete:
+        parser.error('Phase 9 options require seed-realistic-data.')
     with get_session_factory()() as db:
         if command == "cleanup":
             # Keep consumed refresh history until its entire session expires.

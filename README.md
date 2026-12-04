@@ -2,6 +2,26 @@
 
 # StayOps backend
 
+## Phase 9 demonstration dataset
+
+The local Phase 9 seed represents one fictional operator across Ahmedabad, Gandhinagar, Mehsana, Rajkot, Patan, Vadodara, Surat, and Anand. It creates inventory, occupancies, staff scopes, inquiries, twelve monthly finance periods, and complaint and maintenance history in the existing PostgreSQL schema. Historical stays use tenant activity because the occupancy table records current allocations. Synthetic phone numbers are intentionally non-dialable, and email domains are reserved for examples.
+
+Run from `Backend` with the existing virtual environment. Use the exact local development database name. The backup command writes a custom-format dump to `backups/` and checks the restored revision and row counts in disposable PostgreSQL.
+
+```powershell
+python -m app.cli seed-realistic-data --database stayops_db --dry-run
+python -m app.cli seed-realistic-data --database stayops_db --backup
+python -m app.cli seed-realistic-data --database stayops_db --apply --backup-report backups/phase9-<timestamp>.json --archive-obsolete
+python -m app.cli seed-realistic-data --database stayops_db --audit
+python -m app.cli seed-realistic-data --database stayops_db --verify-logins
+```
+
+`--archive-obsolete` removes verified development properties from active discovery by archiving them. Their records, media and historical dependencies remain available for review. Long Living PG and records of uncertain origin are preserved. A successful seed writes counts, archive decisions and the image association manifest to `backups/phase9-<database>-manifest.json`. The repeat run verifies the stored credentials and does not create new records or rotate passwords. Seeding uses no SMTP or Razorpay requests. Test Mode payment history from earlier work is retained, and new ledger entries use manual methods.
+
+The ten representative credentials are stored in `%LOCALAPPDATA%\StayOps\Phase9\<database>-credentials.json` on Windows and `~/.local/share/stayops/phase9/` on other platforms. On Windows, create the directory with access restricted to the account running the seed before applying it. Keep that file out of Git, cloud sync, and web roots. The representative accounts cover Super Admin, Owner, Ahmedabad and Gandhinagar Wardens, Accountant, Security in Mehsana, Maintenance in Rajkot, and tenants in Ahmedabad, Gandhinagar and Patan. The original administrator and existing accounts retain their credentials. Representative tenant scenarios include paid, partially paid, and unpaid current invoices. Other seeded staff profiles are pending password setup.
+
+Reference assets live in [`demo_assets/phase9`](demo_assets/phase9/README.md). Gallery and attachment records use the existing WebP processing and storage. Back up the private object-storage directory together with the database when moving the demo. The seed is restricted to loopback development databases. For a future cloud demonstration, restore into a dedicated environment, review account access and rotate passwords before sharing. Production public discovery excludes records marked as fictional.
+
 FastAPI modular monolith, synchronous SQLAlchemy 2.0, Psycopg 3, PostgreSQL 18,
 Alembic, Argon2id (pwdlib), and PyJWT. The API serves the existing React app
 with role-based authentication, inquiries, tenants, staff, properties, inventory,
